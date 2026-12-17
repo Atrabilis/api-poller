@@ -2,6 +2,8 @@ module github.com/Atrabilis/api-poller
 
 go 1.25.0
 
+toolchain go1.27.5
+
 require (
 	github.com/jackc/pgx/v5 v5.10.0
 	gopkg.in/yaml.v3 v3.0.1
