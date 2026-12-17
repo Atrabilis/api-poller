@@ -82,9 +82,12 @@ jobs:
 
       - name: Create tag (manual run)
         if: github.event_name == 'workflow_dispatch'
+        # Pass the input through env: an expression expanded inside run: becomes shell code (script injection).
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          git tag "${{ inputs.tag }}"
-          git push origin "${{ inputs.tag }}"
+          git tag "$TAG"
+          git push origin "$TAG"
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v3
