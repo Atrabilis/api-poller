@@ -20,8 +20,14 @@ func main() {
 		inputName   = flag.String("input", "", "Optional single input to run")
 		prettyPrint = flag.Bool("pretty", false, "Pretty-print output JSON")
 		writeOnly   = flag.Bool("write-only", false, "Write to storage without printing samples")
+		showVersion = flag.Bool("version", false, "Print the version and exit")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		printVersion()
+		return
+	}
 
 	if *configPath == "" {
 		fmt.Fprintln(os.Stderr, "-config is required")

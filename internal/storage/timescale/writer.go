@@ -264,6 +264,10 @@ func encodeLabels(labels map[string]string) ([]byte, string, error) {
 		return nil, "", err
 	}
 
+	// SHA-1 only builds labels_key, part of the table's unique key; it protects
+	// nothing. Changing the hash would give existing series a new key, so the
+	// upsert would insert duplicates instead of updating them.
+	// nosemgrep: go.lang.security.audit.crypto.use_of_weak_crypto.use-of-sha1
 	sum := sha1.Sum(payload)
 	return payload, hex.EncodeToString(sum[:]), nil
 }
