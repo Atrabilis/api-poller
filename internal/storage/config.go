@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/Atrabilis/api-poller/internal/config"
+	"github.com/Atrabilis/api-poller/internal/storage/postgresreadings"
 	"gopkg.in/yaml.v3"
 )
 
@@ -13,6 +15,8 @@ type FileConfig struct {
 
 type Config struct {
 	Outputs []OutputConfig `yaml:"outputs"`
+	// Readings is what postgres_readings outputs need besides their table.
+	Readings postgresreadings.Settings `yaml:"-"`
 }
 
 type OutputConfig struct {
@@ -20,6 +24,8 @@ type OutputConfig struct {
 	Type        string            `yaml:"type"`
 	Enabled     *bool             `yaml:"enabled,omitempty"`
 	Timescaledb TimescaledbConfig `yaml:"timescaledb,omitempty"`
+
+	PostgresReadings config.StoragePostgresReadingsConfig `yaml:"postgres_readings,omitempty"`
 }
 
 type TimescaledbConfig struct {

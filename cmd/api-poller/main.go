@@ -12,6 +12,7 @@ import (
 	"github.com/Atrabilis/api-poller/internal/cursor"
 	"github.com/Atrabilis/api-poller/internal/poller"
 	"github.com/Atrabilis/api-poller/internal/storage"
+	"github.com/Atrabilis/api-poller/internal/storage/postgresreadings"
 )
 
 func main() {
@@ -47,15 +48,31 @@ func main() {
 		os.Exit(1)
 	}
 
-	writers, err := storage.BuildWriters(storage.Config{Outputs: toStorageOutputs(cfg.Storage.Outputs)})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "init storage: %v\n", err)
-		os.Exit(1)
-	}
+	// An output that cannot be built or written does not stop the others; the
+	// run then fails without advancing cursors, so the next poll retries.
+	writers, initErr := storage.BuildWriters(storage.Config{
+		Outputs: toStorageOutputs(cfg.Storage.Outputs),
+		Readings: postgresreadings.Settings{
+			Source:           cfg.Readings.Source,
+			Plant:            cfg.Readings.Plant,
+			Raw:              cfg.Readings.Raw,
+			CollectorVersion: agentVersion(),
+			Inputs:           cfg.Inputs,
+		},
+	})
 	defer storage.CloseAll(writers)
-
-	if err := storage.WriteAll(context.Background(), writers, samples); err != nil {
-		fmt.Fprintf(os.Stderr, "write storage: %v\n", err)
+	if initErr != nil {
+		reportLines("init storage", initErr)
+	}
+	writeErr := storage.WriteAll(context.Background(), writers, samples)
+	if writeErr != nil {
+		reportLines("write storage", writeErr)
+	}
+	if initErr != nil || writeErr != nil {
+		if pollErr != nil {
+			reportPollFailures(pollErr)
+		}
+		storage.CloseAll(writers)
 		os.Exit(1)
 	}
 
@@ -91,8 +108,13 @@ func main() {
 
 // reportPollFailures prints one "run poller: input ..." line per failed input.
 func reportPollFailures(err error) {
+	reportLines("run poller", err)
+}
+
+// reportLines prints each line of err (one per joined error) after prefix.
+func reportLines(prefix string, err error) {
 	for _, line := range strings.Split(err.Error(), "\n") {
-		fmt.Fprintf(os.Stderr, "run poller: %s\n", line)
+		fmt.Fprintf(os.Stderr, "%s: %s\n", prefix, line)
 	}
 }
 
@@ -113,6 +135,7 @@ func toStorageOutputs(outputs []config.StorageOutput) []storage.OutputConfig {
 				Table:       output.Timescaledb.Table,
 				SSLMode:     output.Timescaledb.SSLMode,
 			},
+			PostgresReadings: output.PostgresReadings,
 		})
 	}
 	return result
