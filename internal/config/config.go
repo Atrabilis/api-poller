@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -10,8 +11,22 @@ import (
 )
 
 type Config struct {
-	Inputs  []Input       `yaml:"inputs"`
-	Storage StorageConfig `yaml:"storage"`
+	Inputs   []Input        `yaml:"inputs"`
+	Storage  StorageConfig  `yaml:"storage"`
+	Readings ReadingsConfig `yaml:"readings"`
+}
+
+// ReadingsConfig identifies the rows a postgres_readings output writes: one
+// row per input and poll, in the source and plant given here. See
+// sql/readings/readings.sql for the table.
+type ReadingsConfig struct {
+	// Source is the data stream the rows belong to: lowercase letters, digits
+	// and underscores, as a partitioned table may name partitions after it.
+	Source string `yaml:"source"`
+	// Plant is the site the inputs are polled at.
+	Plant string `yaml:"plant"`
+	// Raw stores each response body, as received, in the raw column.
+	Raw bool `yaml:"raw"`
 }
 
 type Input struct {
@@ -70,10 +85,32 @@ type StorageConfig struct {
 }
 
 type StorageOutput struct {
-	Name        string                   `yaml:"name"`
-	Type        string                   `yaml:"type"`
-	Enabled     *bool                    `yaml:"enabled,omitempty"`
-	Timescaledb StorageTimescaledbConfig `yaml:"timescaledb,omitempty"`
+	Name             string                        `yaml:"name"`
+	Type             string                        `yaml:"type"`
+	Enabled          *bool                         `yaml:"enabled,omitempty"`
+	Timescaledb      StorageTimescaledbConfig      `yaml:"timescaledb,omitempty"`
+	PostgresReadings StoragePostgresReadingsConfig `yaml:"postgres_readings,omitempty"`
+}
+
+// IsEnabled reports whether the output is used; outputs are enabled unless
+// enabled: false.
+func (o StorageOutput) IsEnabled() bool {
+	return o.Enabled == nil || *o.Enabled
+}
+
+// StoragePostgresReadingsConfig is a PostgreSQL table with the readings
+// layout (sql/readings/readings.sql) and, optionally, the table of the maps
+// its rows refer to by map_hash.
+type StoragePostgresReadingsConfig struct {
+	HostEnv     string `yaml:"host_env"`
+	PortEnv     string `yaml:"port_env"`
+	UserEnv     string `yaml:"user_env"`
+	PasswordEnv string `yaml:"password_env"`
+	DatabaseEnv string `yaml:"database_env"`
+	Schema      string `yaml:"schema"`     // default bronze
+	Table       string `yaml:"table"`      // default readings
+	MapsTable   string `yaml:"maps_table"` // default maps
+	SSLMode     string `yaml:"sslmode"`    // default disable
 }
 
 type StorageTimescaledbConfig struct {
@@ -134,7 +171,27 @@ func applyDefaults(cfg *Config) {
 			}
 		}
 	}
+	for i := range cfg.Storage.Outputs {
+		if cfg.Storage.Outputs[i].Type != "postgres_readings" {
+			continue
+		}
+		pr := &cfg.Storage.Outputs[i].PostgresReadings
+		if pr.Schema == "" {
+			pr.Schema = "bronze"
+		}
+		if pr.Table == "" {
+			pr.Table = "readings"
+		}
+		if pr.MapsTable == "" {
+			pr.MapsTable = "maps"
+		}
+		if pr.SSLMode == "" {
+			pr.SSLMode = "disable"
+		}
+	}
 }
+
+var sourcePattern = regexp.MustCompile(`^[a-z0-9_]+$`)
 
 func validate(cfg Config) error {
 	if len(cfg.Inputs) == 0 {
@@ -174,6 +231,7 @@ func validate(cfg Config) error {
 		}
 	}
 
+	readingsOutput := false
 	for _, output := range cfg.Storage.Outputs {
 		if output.Name == "" {
 			return fmt.Errorf("storage output name is required")
@@ -181,31 +239,91 @@ func validate(cfg Config) error {
 		if output.Type == "" {
 			return fmt.Errorf("storage output %q must define type", output.Name)
 		}
-		if output.Type != "timescaledb" {
+		switch output.Type {
+		case "timescaledb":
+			if err := validateTimescaledb(output); err != nil {
+				return err
+			}
+		case "postgres_readings":
+			if err := validatePostgresReadings(output); err != nil {
+				return err
+			}
+			if output.IsEnabled() {
+				readingsOutput = true
+			}
+		default:
 			return fmt.Errorf("storage output %q has unsupported type %q", output.Name, output.Type)
 		}
-		if output.Timescaledb.HostEnv == "" {
-			return fmt.Errorf("storage output %q timescaledb requires host_env", output.Name)
-		}
-		if output.Timescaledb.PortEnv == "" {
-			return fmt.Errorf("storage output %q timescaledb requires port_env", output.Name)
-		}
-		if output.Timescaledb.UserEnv == "" {
-			return fmt.Errorf("storage output %q timescaledb requires user_env", output.Name)
-		}
-		if output.Timescaledb.PasswordEnv == "" {
-			return fmt.Errorf("storage output %q timescaledb requires password_env", output.Name)
-		}
-		if output.Timescaledb.DatabaseEnv == "" {
-			return fmt.Errorf("storage output %q timescaledb requires database_env", output.Name)
-		}
-		if output.Timescaledb.Schema == "" {
-			return fmt.Errorf("storage output %q timescaledb requires schema", output.Name)
-		}
-		if output.Timescaledb.Table == "" {
-			return fmt.Errorf("storage output %q timescaledb requires table", output.Name)
+	}
+	if readingsOutput {
+		if err := validateReadings(cfg); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+func validateTimescaledb(output StorageOutput) error {
+	if output.Timescaledb.HostEnv == "" {
+		return fmt.Errorf("storage output %q timescaledb requires host_env", output.Name)
+	}
+	if output.Timescaledb.PortEnv == "" {
+		return fmt.Errorf("storage output %q timescaledb requires port_env", output.Name)
+	}
+	if output.Timescaledb.UserEnv == "" {
+		return fmt.Errorf("storage output %q timescaledb requires user_env", output.Name)
+	}
+	if output.Timescaledb.PasswordEnv == "" {
+		return fmt.Errorf("storage output %q timescaledb requires password_env", output.Name)
+	}
+	if output.Timescaledb.DatabaseEnv == "" {
+		return fmt.Errorf("storage output %q timescaledb requires database_env", output.Name)
+	}
+	if output.Timescaledb.Schema == "" {
+		return fmt.Errorf("storage output %q timescaledb requires schema", output.Name)
+	}
+	if output.Timescaledb.Table == "" {
+		return fmt.Errorf("storage output %q timescaledb requires table", output.Name)
+	}
+	return nil
+}
+
+func validatePostgresReadings(output StorageOutput) error {
+	pr := output.PostgresReadings
+	required := []struct{ key, value string }{
+		{"host_env", pr.HostEnv},
+		{"port_env", pr.PortEnv},
+		{"user_env", pr.UserEnv},
+		{"password_env", pr.PasswordEnv},
+		{"database_env", pr.DatabaseEnv},
+	}
+	for _, r := range required {
+		if r.value == "" {
+			return fmt.Errorf("storage output %q postgres_readings requires %s", output.Name, r.key)
+		}
+	}
+	return nil
+}
+
+// validateReadings checks what an enabled postgres_readings output needs: the
+// row identity, and metric names that are unique within each input, since
+// they become the keys of payload.fields.
+func validateReadings(cfg Config) error {
+	if !sourcePattern.MatchString(cfg.Readings.Source) {
+		return fmt.Errorf("a postgres_readings output requires readings.source of lowercase letters, digits and underscores, got %q", cfg.Readings.Source)
+	}
+	if strings.TrimSpace(cfg.Readings.Plant) == "" {
+		return fmt.Errorf("a postgres_readings output requires readings.plant")
+	}
+	for _, input := range cfg.Inputs {
+		seen := make(map[string]bool, len(input.Metrics))
+		for _, metric := range input.Metrics {
+			if seen[metric.Name] {
+				return fmt.Errorf("input %q has metric %q twice; a postgres_readings output needs unique metric names per input", input.Name, metric.Name)
+			}
+			seen[metric.Name] = true
+		}
+	}
 	return nil
 }

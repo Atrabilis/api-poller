@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,9 @@ type Sample struct {
 	Labels      map[string]string `json:"labels,omitempty"`
 	TS          time.Time         `json:"ts"`
 	SourceURL   string            `json:"source_url"`
+	// Response is the body the values were extracted from, as received. The
+	// samples of one input share it; it is not printed.
+	Response []byte `json:"-"`
 }
 
 // CursorUpdate is a candidate new cursor value produced by a poll. Callers
@@ -115,7 +119,13 @@ func runInput(ctx context.Context, input config.Input) ([]Sample, *CursorUpdate,
 		return nil, nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(errBody))
 	}
 
-	payload, err := decode.Payload(resp.Body, input.Response.Format)
+	// The body is read whole (the decoders needed all of it anyway) so the
+	// readings output can keep it as received.
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read response: %w", err)
+	}
+	payload, err := decode.Payload(bytes.NewReader(responseBody), input.Response.Format)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -151,6 +161,7 @@ func runInput(ctx context.Context, input config.Input) ([]Sample, *CursorUpdate,
 			if err != nil {
 				return nil, nil, fmt.Errorf("metric %q build sample: %w", metric.Name, err)
 			}
+			sample.Response = responseBody
 			samples = append(samples, sample)
 			break
 		}

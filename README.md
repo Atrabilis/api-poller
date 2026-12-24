@@ -16,6 +16,8 @@ them to PostgreSQL/TimescaleDB.
 - Simple numeric transforms with `scale` and `offset`
 - NDJSON output to validate configs against real devices
 - PostgreSQL/TimescaleDB storage with env-driven connection settings
+- A readings output (`postgres_readings`): one row per input and poll in a
+  generic readings table, with the response body and the metric map kept
 
 ## Example
 
@@ -190,6 +192,65 @@ generic row model:
 That keeps the collector general: each new API integration only changes YAML,
 not the SQL table schema.
 
+## Readings output
+
+A `postgres_readings` output writes the same run to a table with the readings
+layout of [`sql/readings/readings.sql`](sql/readings/readings.sql), the
+contract other collectors also write to: one row per input and poll, keyed by
+`(source, plant, device, subdevice, ts, record_key)`.
+
+```yaml
+readings:
+  source: io_modules   # data stream: lowercase letters, digits and underscores
+  plant: site_a
+  raw: true            # keep each response body in the raw column
+
+storage:
+  outputs:
+    - name: local_readings
+      type: postgres_readings
+      postgres_readings:
+        host_env: PG_HOST
+        port_env: PG_PORT
+        user_env: PG_USER
+        password_env: PG_PASSWORD
+        database_env: PG_DB
+        schema: bronze      # default
+        table: readings     # default
+        maps_table: maps    # default
+        sslmode: disable    # default
+```
+
+Each row holds:
+
+| Column | Value |
+|---|---|
+| `source`, `plant` | `readings.source`, `readings.plant` |
+| `device` | the input name; `subdevice` and `record_key` are `''` |
+| `ts` | the time the input was polled, the same as in the samples table |
+| `payload` | `{"fields": {metric: value}, "meta": {"url": requested URL}}`, values after `transform` |
+| `protocol` | `http` |
+| `raw` | the response body as received, with `readings.raw: true` |
+| `collector_version` | the version `-version` prints |
+| `map_hash` | the map of the input, stored once in `maps_table` |
+
+The map of an input is what turns a response into named values: the response
+format, `items_path` and, for each metric, its name, `value_path`, `where`,
+`scale`, `offset` and labels (units included). The request (URL, headers,
+body) is left out, so secrets in headers never reach the table and a device
+that moves to another address keeps its map. Labels are not repeated in every
+row: they are in the map. Metric names must be unique within an input, as
+they are the keys of `payload.fields`.
+
+The output checks the table when it starts and refuses one that does not meet
+the contract. A row written again with the same content is left untouched.
+The maps table is optional: without it the rows still carry `map_hash`.
+
+When an output cannot be built (a missing table, a missing env variable) or
+written (the server is down), the other outputs still get the samples; the
+run prints `init storage:` or `write storage:` with the output name, exits
+with status 1 and does not advance cursors, so the next poll retries.
+
 ## Secrets in headers
 
 `request.headers` values support `${VAR_NAME}` expansion from the process
@@ -223,7 +284,7 @@ go vet ./...
 go test ./...
 ```
 
-`cmd/api-poller/e2e_test.go` builds the binary and runs it like the systemd timer (`-config <file> -write-only`) against a fake HTTP device and a real PostgreSQL table with the layout of `psda.api_samples`. It covers a Soltec XML status page with basic auth taken from the environment, a Moxa E1240 JSON list with `items_path`, `where` and `transform`, a device rejecting missing credentials, and one unreachable device in a config with others.
+`cmd/api-poller/e2e_test.go` and `e2e_readings_test.go` build the binary and runs it like the systemd timer (`-config <file> -write-only`) against a fake HTTP device and a real PostgreSQL table with the layout of `psda.api_samples`. It covers a Soltec XML status page with basic auth taken from the environment, a Moxa E1240 JSON list with `items_path`, `where` and `transform`, a device rejecting missing credentials, and one unreachable device in a config with others. The readings tests create the tables of `sql/readings/readings.sql` and check the rows, the stored maps, and that the other output keeps its rows when the readings output is down or its table is missing.
 
 **When an input fails** (device unreachable, HTTP error, bad payload), the other inputs of the same config are still polled and written, and their cursors advance; each failed input is printed as `run poller: input "<name>": <error>` and the run exits with status 1 so systemd marks it as failed. Before 2026-10-27 the first failure dropped the whole run.
 
