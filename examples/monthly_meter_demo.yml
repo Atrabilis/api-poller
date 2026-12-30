@@ -1,0 +1,25 @@
+# Meter readings from an API that serves whole months, with the key in the URL.
+# Without storage outputs the records are only printed:
+#   METERS_API_KEY=... go run ./cmd/api-poller -config ./examples/monthly_meter_demo.yml
+inputs:
+  - name: meter_1
+    request:
+      url: https://api.example.com/v2/readings?point=METER_1&month=__PERIOD__&key=${METERS_API_KEY}
+      timeout: 60s
+      periods:
+        unit: month
+        layout: "200601"
+        timezone: America/Santiago
+    response:
+      items_path: $[0].readings
+      empty_status: [404]
+      record:
+        ts_path: $.utc
+        ts_layout: "2006-01-02T15:04:05"
+    metrics:
+      - name: energy_exported
+        value_path: $.exported
+        labels: {unit: kWh}
+      - name: energy_imported
+        value_path: $.imported
+        labels: {unit: kWh}

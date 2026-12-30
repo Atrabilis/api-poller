@@ -1,7 +1,7 @@
 -- Readings contract: the tables a postgres_readings output writes to.
 --
--- One row per input and poll; the values of every metric of the input go in
--- payload. The output checks the table when it starts:
+-- One row per input and poll, or per input and record when the input has
+-- response.record; the values of every metric of the input go in payload. The output checks the table when it starts:
 --   * required: the six key columns, payload, and a primary key or unique
 --     index on exactly (source, plant, device, subdevice, ts, record_key);
 --   * optional: protocol, tags, raw, collector_version, map_hash and
@@ -20,12 +20,12 @@ CREATE TABLE bronze.readings (
   plant             text        NOT NULL,             -- the config's readings.plant
   device            text        NOT NULL,             -- the input name
   subdevice         text        NOT NULL DEFAULT '',  -- '' (not used by this collector)
-  ts                timestamptz NOT NULL,             -- time the input was polled (UTC)
-  record_key        text        NOT NULL DEFAULT '',  -- '' (one row per input and poll)
+  ts                timestamptz NOT NULL,             -- time the input was polled, or the record's own time (UTC)
+  record_key        text        NOT NULL DEFAULT '',  -- '' (not used by this collector)
   protocol          text,                             -- 'http'
   tags              jsonb,                            -- not used by this collector (NULL)
   payload           jsonb       NOT NULL,             -- {"fields": {metric: value}, "meta": {"url": ...}}
-  raw               bytea,                            -- the response body as received, with readings.raw: true
+  raw               bytea,                            -- the response body (or the record) as received, with readings.raw: true
   collector_version text,                             -- collector version, e.g. v0.1.0+def1234abcd
   map_hash          text,                             -- map of the input that produced the row, see bronze.maps
   ingested_at       timestamptz NOT NULL DEFAULT now(), -- last write or correction
@@ -34,7 +34,7 @@ CREATE TABLE bronze.readings (
 
 -- Maps referenced by readings.map_hash, written once per new hash. A map is
 -- what decides how a response becomes named values: response format,
--- items_path and, per metric, name, value_path, where, scale, offset and
+-- items_path, record and, per metric, name, value_path, where, scale, offset and
 -- labels (units live here, not in every row). The request (URL, headers,
 -- body) is left out. map_hash = 'm1:' || hex of the first 16 bytes of
 -- sha256 over the collector's compact JSON, which is content. jsonb reorders

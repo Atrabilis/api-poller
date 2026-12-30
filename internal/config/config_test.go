@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testInputs = `inputs:
@@ -91,5 +92,56 @@ func TestReadingsSettingsOnlyRequiredByAnEnabledOutput(t *testing.T) {
 `
 	if _, err := load(t, timescale+testInputs); err != nil {
 		t.Fatalf("a timescaledb-only config must load as before: %v", err)
+	}
+}
+
+func TestRecordValidation(t *testing.T) {
+	const good = `
+inputs:
+  - name: meter_1
+    state: {file: /tmp/c.json, initial_value: "2026-01-01T00:00:00Z", overlap: 72h}
+    request:
+      url: http://h/m?period=__PERIOD__
+      periods: {unit: month, layout: "200601"}
+    response:
+      items_path: $[0].values
+      empty_status: [404]
+      record: {ts_path: $.utc}
+    metrics: [{name: out, value_path: $.out}]
+`
+	load := func(text string) (Config, error) {
+		path := filepath.Join(t.TempDir(), "c.yml")
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	cfg, err := load(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := cfg.Inputs[0]
+	if in.Response.Record.TSLayout != time.RFC3339 || in.Response.Record.TSTimezone != "UTC" || in.Request.Periods.Timezone != "UTC" || in.State.Overlap != 72*time.Hour {
+		t.Errorf("defaults: %+v %+v %+v", in.Response.Record, in.Request.Periods, in.State)
+	}
+	for _, c := range []struct{ old, new, want string }{
+		{"record: {ts_path: $.utc}", "format: json", "missing cursor_path"},
+		{"ts_path: $.utc", "ts_layout: x", "missing ts_path"},
+		{"unit: month", "unit: year", "must be day or month"},
+		{"period=__PERIOD__", "period=202601", "is not in request.url"},
+		{`"2026-01-01T00:00:00Z"`, `"0"`, "must be an RFC 3339 time"},
+		{"overlap: 72h", "overlap: -1h", "cannot be negative"},
+		{"overlap: 72h", "cursor_path: $.id", "cannot be used with response.record"},
+		{"items_path: $[0].values", "format: json", "needs response.items_path"},
+		{`layout: "200601"`, `layout: "200601", timezone: Nowhere/None`, "periods.timezone"},
+	} {
+		_, err := load(strings.Replace(good, c.old, c.new, 1))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s -> %s: err = %v, want %q", c.old, c.new, err, c.want)
+		}
+	}
+	stateless := strings.Replace(strings.Replace(good, "record: {ts_path: $.utc}", "format: json", 1), "    state:", "    # state:", 1)
+	if _, err := load(stateless); err == nil || !strings.Contains(err.Error(), "request.periods needs response.record") {
+		t.Errorf("periods without record: %v", err)
 	}
 }

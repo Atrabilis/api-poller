@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -29,9 +26,12 @@ type Sample struct {
 	ValueJSON   json.RawMessage   `json:"value_json,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	TS          time.Time         `json:"ts"`
-	SourceURL   string            `json:"source_url"`
-	// Response is the body the values were extracted from, as received. The
-	// samples of one input share it; it is not printed.
+	// SourceURL is the URL requested. ${VAR} references in it are kept as
+	// written, so a secret never reaches the outputs.
+	SourceURL string `json:"source_url"`
+	// Response is the body the values were extracted from, as received, or
+	// only the record with response.record. The samples of one input (or
+	// record) share it; it is not printed.
 	Response []byte `json:"-"`
 }
 
@@ -54,13 +54,20 @@ func Run(ctx context.Context, cfg config.Config, inputFilter string) ([]Sample, 
 	var samples []Sample
 	var cursorUpdates []CursorUpdate
 	var failures []error
+	// A record input may have nothing new, which is not an error.
+	var recordInput bool
 
 	for _, input := range cfg.Inputs {
 		if inputFilter != "" && input.Name != inputFilter {
 			continue
 		}
 
-		inputSamples, cursorUpdate, err := runInput(ctx, input)
+		run := runInput
+		if input.Response.Record != nil {
+			recordInput = true
+			run = runRecordInput
+		}
+		inputSamples, cursorUpdate, err := run(ctx, input)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("input %q: %w", input.Name, err))
 			continue
@@ -71,7 +78,7 @@ func Run(ctx context.Context, cfg config.Config, inputFilter string) ([]Sample, 
 		}
 	}
 
-	if inputFilter != "" && len(samples) == 0 && len(failures) == 0 {
+	if inputFilter != "" && len(samples) == 0 && len(failures) == 0 && !recordInput {
 		return nil, nil, fmt.Errorf("input %q not found or produced no samples", inputFilter)
 	}
 
@@ -79,9 +86,6 @@ func Run(ctx context.Context, cfg config.Config, inputFilter string) ([]Sample, 
 }
 
 func runInput(ctx context.Context, input config.Input) ([]Sample, *CursorUpdate, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, input.Request.Timeout)
-	defer cancel()
-
 	requestURL := input.Request.URL
 	requestBody := input.Request.Body
 	var cursorValue string
@@ -95,35 +99,9 @@ func runInput(ctx context.Context, input config.Input) ([]Sample, *CursorUpdate,
 		requestBody = strings.ReplaceAll(requestBody, input.State.Placeholder, cursorValue)
 	}
 
-	var body io.Reader
-	if requestBody != "" {
-		body = strings.NewReader(requestBody)
-	}
-
-	req, err := http.NewRequestWithContext(reqCtx, input.Request.Method, requestURL, body)
+	responseBody, _, err := fetch(ctx, input, requestURL, requestBody)
 	if err != nil {
-		return nil, nil, fmt.Errorf("build request: %w", err)
-	}
-	for key, value := range input.Request.Headers {
-		req.Header.Set(key, expandEnv(value))
-	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, nil, fmt.Errorf("execute request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(errBody))
-	}
-
-	// The body is read whole (the decoders needed all of it anyway) so the
-	// readings output can keep it as received.
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read response: %w", err)
+		return nil, nil, err
 	}
 	payload, err := decode.Payload(bytes.NewReader(responseBody), input.Response.Format)
 	if err != nil {
@@ -138,10 +116,7 @@ func runInput(ctx context.Context, input config.Input) ([]Sample, *CursorUpdate,
 	observedAt := time.Now().UTC()
 	var samples []Sample
 	for _, metric := range input.Metrics {
-		conditions := make([]extract.Condition, 0, len(metric.Where))
-		for _, c := range metric.Where {
-			conditions = append(conditions, extract.Condition{Path: c.Path, Equals: c.Equals})
-		}
+		conditions := toConditions(metric.Where)
 
 		for _, item := range items {
 			match, err := extract.MatchesAll(item, conditions)
@@ -187,6 +162,14 @@ func runInput(ctx context.Context, input config.Input) ([]Sample, *CursorUpdate,
 	}
 
 	return samples, cursorUpdate, nil
+}
+
+func toConditions(where []config.Condition) []extract.Condition {
+	conditions := make([]extract.Condition, 0, len(where))
+	for _, c := range where {
+		conditions = append(conditions, extract.Condition{Path: c.Path, Equals: c.Equals})
+	}
+	return conditions
 }
 
 func buildSample(inputName, metricName, sourceURL string, observedAt time.Time, labels map[string]string, rawValue any, transform config.Transform) (Sample, error) {
@@ -253,12 +236,4 @@ func stringifyScalar(value any) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-// expandEnv resolves ${VAR_NAME} references in header values from the
-// process environment, so secrets can live in the deployed .env file
-// (same *_env indirection already used for storage credentials) instead of
-// as plaintext in the committed YAML config.
-func expandEnv(value string) string {
-	return os.Expand(value, os.Getenv)
 }
