@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	// Zone names must resolve on hosts without a time zone database too.
+	_ "time/tzdata"
 
 	"gopkg.in/yaml.v3"
 )
@@ -42,11 +44,16 @@ type Input struct {
 // persisted at File (or InitialValue if File doesn't exist yet). After a
 // successful poll, File is updated with the highest value found at
 // CursorPath across the extracted items.
+//
+// With response.record the cursor is the newest record timestamp written, so
+// CursorPath is not used and InitialValue is an RFC 3339 time. Records older
+// than the cursor minus Overlap are dropped.
 type State struct {
-	File         string `yaml:"file"`
-	Placeholder  string `yaml:"placeholder"`
-	CursorPath   string `yaml:"cursor_path"`
-	InitialValue string `yaml:"initial_value"`
+	File         string        `yaml:"file"`
+	Placeholder  string        `yaml:"placeholder"`
+	CursorPath   string        `yaml:"cursor_path"`
+	InitialValue string        `yaml:"initial_value"`
+	Overlap      time.Duration `yaml:"overlap"`
 }
 
 type Request struct {
@@ -55,12 +62,42 @@ type Request struct {
 	Timeout time.Duration     `yaml:"timeout"`
 	Headers map[string]string `yaml:"headers"`
 	Body    string            `yaml:"body"`
+	Periods *Periods          `yaml:"periods"`
 }
+
+// Periods is for APIs that serve whole calendar periods: the request is made
+// once per period between the cursor (minus the overlap) and now, with
+// Placeholder replaced in request.url and request.body by the start of the
+// period. Without state only the current period is requested.
+type Periods struct {
+	Placeholder string `yaml:"placeholder"` // default "__PERIOD__"
+	Unit        string `yaml:"unit"`        // "day" or "month"
+	Layout      string `yaml:"layout"`      // Go time layout of the period start
+	Timezone    string `yaml:"timezone"`    // where periods start; default UTC
+}
+
+// Location returns the zone the periods are in.
+func (p Periods) Location() (*time.Location, error) { return time.LoadLocation(p.Timezone) }
 
 type Response struct {
 	Format    string `yaml:"format"`
 	ItemsPath string `yaml:"items_path"`
+	// EmptyStatus lists the HTTP status codes that mean "no records", for
+	// APIs that answer an empty period with an error code. Needs Record.
+	EmptyStatus []int   `yaml:"empty_status"`
+	Record      *Record `yaml:"record"`
 }
+
+// Record makes every item of items_path a row of its own, at the time the
+// item carries, instead of one row per poll at the time of the poll.
+type Record struct {
+	TSPath     string `yaml:"ts_path"`
+	TSLayout   string `yaml:"ts_layout"`   // Go time layout; default RFC 3339
+	TSTimezone string `yaml:"ts_timezone"` // for layouts without a zone; default UTC
+}
+
+// Location returns the zone of timestamps that do not carry one.
+func (r Record) Location() (*time.Location, error) { return time.LoadLocation(r.TSTimezone) }
 
 type Metric struct {
 	Name      string            `yaml:"name"`
@@ -157,11 +194,27 @@ func applyDefaults(cfg *Config) {
 		if strings.TrimSpace(input.Response.Format) == "" {
 			input.Response.Format = "json"
 		}
+		if r := input.Response.Record; r != nil {
+			if r.TSLayout == "" {
+				r.TSLayout = time.RFC3339
+			}
+			if r.TSTimezone == "" {
+				r.TSTimezone = "UTC"
+			}
+		}
+		if p := input.Request.Periods; p != nil {
+			if p.Placeholder == "" {
+				p.Placeholder = "__PERIOD__"
+			}
+			if p.Timezone == "" {
+				p.Timezone = "UTC"
+			}
+		}
 		if input.State != nil {
 			if input.State.Placeholder == "" {
 				input.State.Placeholder = "__CURSOR__"
 			}
-			if input.State.InitialValue == "" {
+			if input.State.InitialValue == "" && input.Response.Record == nil {
 				input.State.InitialValue = "0"
 			}
 		}
@@ -209,7 +262,7 @@ func validate(cfg Config) error {
 			if input.State.File == "" {
 				return fmt.Errorf("input %q state is missing file", input.Name)
 			}
-			if input.State.CursorPath == "" {
+			if input.State.CursorPath == "" && input.Response.Record == nil {
 				return fmt.Errorf("input %q state is missing cursor_path", input.Name)
 			}
 		}
@@ -217,6 +270,9 @@ func validate(cfg Config) error {
 		case "", "json", "xml":
 		default:
 			return fmt.Errorf("input %q has unsupported response.format %q", input.Name, input.Response.Format)
+		}
+		if err := validateRecord(input); err != nil {
+			return fmt.Errorf("input %q %w", input.Name, err)
 		}
 		if len(input.Metrics) == 0 {
 			return fmt.Errorf("input %q must define at least one metric", input.Name)
@@ -261,6 +317,61 @@ func validate(cfg Config) error {
 		}
 	}
 
+	return nil
+}
+
+// validateRecord checks response.record and the options that depend on it.
+func validateRecord(input Input) error {
+	record, periods, state := input.Response.Record, input.Request.Periods, input.State
+	if record == nil {
+		switch {
+		case periods != nil:
+			return fmt.Errorf("request.periods needs response.record")
+		case len(input.Response.EmptyStatus) > 0:
+			return fmt.Errorf("response.empty_status needs response.record")
+		case state != nil && state.Overlap != 0:
+			return fmt.Errorf("state.overlap needs response.record")
+		}
+		return nil
+	}
+
+	if input.Response.Format != "json" {
+		return fmt.Errorf("response.record needs response.format json")
+	}
+	if input.Response.ItemsPath == "" {
+		return fmt.Errorf("response.record needs response.items_path")
+	}
+	if record.TSPath == "" {
+		return fmt.Errorf("response.record is missing ts_path")
+	}
+	if _, err := record.Location(); err != nil {
+		return fmt.Errorf("response.record.ts_timezone: %w", err)
+	}
+	if periods != nil {
+		if periods.Unit != "day" && periods.Unit != "month" {
+			return fmt.Errorf("request.periods.unit must be day or month, got %q", periods.Unit)
+		}
+		if periods.Layout == "" {
+			return fmt.Errorf("request.periods is missing layout")
+		}
+		if _, err := periods.Location(); err != nil {
+			return fmt.Errorf("request.periods.timezone: %w", err)
+		}
+		if !strings.Contains(input.Request.URL, periods.Placeholder) && !strings.Contains(input.Request.Body, periods.Placeholder) {
+			return fmt.Errorf("request.periods placeholder %q is not in request.url or request.body", periods.Placeholder)
+		}
+	}
+	if state != nil {
+		if state.CursorPath != "" {
+			return fmt.Errorf("state.cursor_path cannot be used with response.record: the cursor is the record timestamp")
+		}
+		if _, err := time.Parse(time.RFC3339, state.InitialValue); err != nil {
+			return fmt.Errorf("state.initial_value must be an RFC 3339 time with response.record: %w", err)
+		}
+		if state.Overlap < 0 {
+			return fmt.Errorf("state.overlap cannot be negative")
+		}
+	}
 	return nil
 }
 

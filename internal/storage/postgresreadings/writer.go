@@ -1,7 +1,8 @@
 // Package postgresreadings is the postgres_readings storage output. It writes
 // the samples of a run to a table with the readings layout
-// (sql/readings/readings.sql): one row per input and poll, with every metric
-// of the input in payload.fields. The metric definitions of each input (the
+// (sql/readings/readings.sql): one row per input and poll, or per input and
+// record with response.record, with every metric of the input in
+// payload.fields. The metric definitions of each input (the
 // "map" that turns a response into named values) go once to a maps table,
 // and each row refers to its map by map_hash.
 package postgresreadings
@@ -233,12 +234,12 @@ func (w *Writer) Close() {
 	}
 }
 
-// BuildReadings groups samples into readings, one per input and poll time,
-// in the order the inputs were polled:
+// BuildReadings groups samples into readings, one per input and timestamp
+// (the poll time, or the record's with response.record), in the order the inputs were polled:
 //   - device: the input name; subdevice and record_key: empty strings;
 //   - payload.fields: each metric under its name; payload.meta.url: the URL
-//     requested;
-//   - raw: the response body, when settings.Raw is set;
+//     requested, with ${VAR} references instead of their values;
+//   - raw: the response body (or the record), when settings.Raw is set;
 //   - map_hash: the hash of the input's map (see InputMap).
 func BuildReadings(samples []poller.Sample, settings Settings, maps map[string]inputMap) ([]readings.Reading, error) {
 	index := map[string]int{}
@@ -307,7 +308,16 @@ func sampleValue(s poller.Sample) (any, error) {
 type mapDefinition struct {
 	Format    string      `json:"format"`
 	ItemsPath string      `json:"items_path,omitempty"`
+	Record    *mapRecord  `json:"record,omitempty"`
 	Metrics   []mapMetric `json:"metrics"`
+}
+
+// mapRecord is only present with response.record, so the hash of a map
+// without it does not change.
+type mapRecord struct {
+	TSPath     string `json:"ts_path"`
+	TSLayout   string `json:"ts_layout"`
+	TSTimezone string `json:"ts_timezone"`
 }
 
 type mapMetric struct {
@@ -335,6 +345,9 @@ func InputMap(input config.Input) (hash string, content []byte, err error) {
 		Format:    input.Response.Format,
 		ItemsPath: input.Response.ItemsPath,
 		Metrics:   make([]mapMetric, 0, len(input.Metrics)),
+	}
+	if r := input.Response.Record; r != nil {
+		def.Record = &mapRecord{TSPath: r.TSPath, TSLayout: r.TSLayout, TSTimezone: r.TSTimezone}
 	}
 	for _, m := range input.Metrics {
 		mm := mapMetric{

@@ -14,6 +14,8 @@ them to PostgreSQL/TimescaleDB.
 - JSON and XML response parsing into generic Go values
 - Declarative extraction using `items_path`, `value_path`, and `where`
 - Simple numeric transforms with `scale` and `offset`
+- Records that carry their own time (`response.record`), and APIs that only
+  serve whole days or months (`request.periods`)
 - NDJSON output to validate configs against real devices
 - PostgreSQL/TimescaleDB storage with env-driven connection settings
 - A readings output (`postgres_readings`): one row per input and poll in a
@@ -172,6 +174,59 @@ This mechanism is generic: any API that supports "give me records since X"
 via a URL/body parameter can use it, not just Kizeo. Inputs without a
 `state` block are completely unaffected — this is purely opt-in.
 
+## Records with their own time
+
+By default an input is a snapshot: each metric takes the first item that
+matches, at the time of the poll. An API that returns a list of past readings
+needs `response.record` instead: every item of `items_path` becomes a row, at
+the time the item carries. JSON only.
+
+```yaml
+inputs:
+  - name: meter_1
+    state:
+      file: /var/lib/api-poller/meter_1.json
+      initial_value: "2026-01-01T00:00:00Z"  # where the first run starts
+      overlap: 72h                           # read again behind the cursor
+    request:
+      url: https://api.example.com/v2/readings?point=METER_1&month=__PERIOD__&key=${METERS_API_KEY}
+      timeout: 60s
+      periods:
+        unit: month                  # or day
+        layout: "200601"             # Go time layout of the period start
+        timezone: America/Santiago   # where periods start; default UTC
+        placeholder: "__PERIOD__"    # default
+    response:
+      items_path: $[0].readings
+      empty_status: [404]            # codes that mean "no records"
+      record:
+        ts_path: $.utc
+        ts_layout: "2006-01-02T15:04:05"  # default RFC 3339
+        ts_timezone: UTC                  # if the layout has no zone; default UTC
+    metrics:
+      - name: energy_exported
+        value_path: $.exported
+        labels: {unit: kWh}
+```
+
+- **The cursor is the newest record timestamp written**, so `cursor_path` is
+  not used. Older records than the cursor minus `overlap` are dropped before
+  writing, even if the API can only return the whole month.
+- **`overlap` picks up corrections and late records.** The readings output
+  leaves rows that did not change untouched, so repeating them costs no writes.
+  A record corrected after the overlap has passed is not seen.
+- **`request.periods` makes one request per period** between the cursor minus
+  the overlap and now: one most of the time, two right after a month change,
+  and as many as needed after an outage, up to 24.
+- **`empty_status` covers a period that has no records yet.** If no period has
+  any, the input fails: a wrong point would look the same.
+- **It is all or nothing per input.** If a period fails, a record has no valid
+  time, or two records have the same time, nothing of that input is written
+  and the cursor stays.
+- Without `state` only the current period is requested and every record is
+  written each time.
+- The `raw` column holds the record, not the whole response.
+
 ## Storage table shape
 
 The PostgreSQL writer expects the target table to exist already, with this
@@ -196,7 +251,8 @@ not the SQL table schema.
 
 A `postgres_readings` output writes the same run to a table with the readings
 layout of [`sql/readings/readings.sql`](sql/readings/readings.sql), the
-contract other collectors also write to: one row per input and poll, keyed by
+contract other collectors also write to: one row per input and poll (or per
+record, see above), keyed by
 `(source, plant, device, subdevice, ts, record_key)`.
 
 ```yaml
@@ -227,10 +283,10 @@ Each row holds:
 |---|---|
 | `source`, `plant` | `readings.source`, `readings.plant` |
 | `device` | the input name; `subdevice` and `record_key` are `''` |
-| `ts` | the time the input was polled, the same as in the samples table |
+| `ts` | the time the input was polled, or the record's own time; the same as in the samples table |
 | `payload` | `{"fields": {metric: value}, "meta": {"url": requested URL}}`, values after `transform` |
 | `protocol` | `http` |
-| `raw` | the response body as received, with `readings.raw: true` |
+| `raw` | the response body, or the record, as received, with `readings.raw: true` |
 | `collector_version` | the version `-version` prints |
 | `map_hash` | the map of the input, stored once in `maps_table` |
 
@@ -266,12 +322,28 @@ headers:
 process environment), never as plaintext in the committed YAML. Values
 without a `${...}` reference are used as-is, so this is opt-in per header.
 
+### Secrets in the URL
+
+Some APIs only take the key in the URL. `request.url` resolves `${VAR_NAME}`
+references the same way, with these differences:
+
+- The value is only put in the request. The rows (`payload.meta.url`,
+  `source_url`), the printed samples and the errors keep `${VAR_NAME}`.
+- An unset or empty variable is an error, and no request is made.
+- Only the `${NAME}` form is replaced, so `?$filter=...` is left as it is. The
+  value is inserted verbatim: encode it if it has reserved characters.
+- Redirects to another server are refused, as they would carry the URL along.
+
+Prefer a header when the API accepts it: a URL can still end up in the logs of
+the server and of any proxy in between.
+
 ## Notes
 
 - Paths support a small subset tailored for telemetry payloads:
   - `$.io.ai`
   - `$.aiValueScaled`
   - `$.items[0].value`
+  - `$[0].items` (the document is an array)
 - `where` runs against each item returned by `items_path`.
 - If `items_path` is omitted, metrics are resolved against the whole document.
 - For XML, paths are resolved relative to the root element, so `<response><roll>`
